@@ -252,10 +252,46 @@
     } catch (e) {
       console.warn('No se pudo leer datos locales, usando configuración predeterminada:', e);
     }
-    return JSON.parse(JSON.stringify(DEFAULT_DEMO_DATA));
+    return emptyBusinessData();
+  }
+
+  // Negocio en cero: solo las cuentas de Tesorería, con saldo $0
+  function emptyBusinessData() {
+    return {
+      products: [], movements: [], credits: [], sales: [], purchases: [], expenses: [],
+      customers: [], suppliers: [], investments: [], cashMovements: [],
+      accounts: DEFAULT_DEMO_DATA.accounts.map(a => Object.assign({}, a, { balance: 0, balance_base: 0 })),
+    };
   }
 
   const initialData = loadPersistedData();
+
+  // ==========================================================================
+  // REINICIO DE DATOS DESDE CERO (se aplica una sola vez en cada equipo)
+  // Borra ventas, compras, inventario, cartera, caja, gastos, clientes,
+  // proveedores e inversión. Antes guarda una copia en este equipo.
+  // El primer equipo que sincroniza limpia también la nube y deja una marca
+  // para que los demás equipos no vuelvan a borrar lo registrado después.
+  // ==========================================================================
+  const DATA_RESET_ID = 'reset-2026-12-01';
+  const DATA_RESET_KEY = 'yumax_data_reset_id';
+  let dataResetAtLoad = false;
+  (function applyDataReset() {
+    try {
+      if (localStorage.getItem(DATA_RESET_KEY) === DATA_RESET_ID) return;
+      const prev = localStorage.getItem(STORAGE_KEY);
+      if (prev) {
+        try { localStorage.setItem('yumax_backup_before_' + DATA_RESET_ID, prev); } catch (e) { console.warn('No se pudo guardar la copia previa al reinicio', e); }
+      }
+      const empty = emptyBusinessData();
+      Object.keys(empty).forEach(k => { initialData[k] = empty[k]; });
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(empty));
+      localStorage.setItem(DATA_RESET_KEY, DATA_RESET_ID);
+      dataResetAtLoad = true;
+    } catch (e) {
+      console.warn('No se pudo aplicar el reinicio de datos:', e);
+    }
+  })();
 
   // REGISTROS DE PRUEBA ANTIGUOS QUE NO DEBEN EXISTIR EN LOS DATOS REALES
   // Compra COM-7701 (PUR-1001): registro de prueba de la primera versión de la app.
@@ -293,6 +329,7 @@
       role: 'ADMINISTRATOR',
     },
     inventorySearch: '',
+    salesSearch: '',
     inventoryCategory: 'ALL',
     inventoryLocation: 'ALL',
     inventoryStockFilter: 'ALL',
@@ -353,6 +390,7 @@
     dashFrom: '',
     dashTo: '',
     showNewInvestmentModal: false,
+    amortizeInvestmentId: null,
     mobileNavOpen: false,
     showSyncChoice: null,
     supPeriod: 'ALL',
@@ -536,6 +574,17 @@
     return `${parseInt(d, 10)} ${MONTHS_ES[parseInt(m, 10) - 1]} ${y}`;
   }
 
+  // "2026-12-01 14:32" -> "1 Dic 2026, 14:32" (fecha y hora reales del registro)
+  function formatStampES(stamp) {
+    const key = extractDateKey(stamp);
+    if (!key) return null;
+    const t = String(stamp).slice(10).match(/(\d{2}):(\d{2})/);
+    return formatDateKeyES(key) + (t ? `, ${t[1]}:${t[2]}` : '');
+  }
+  function recordDateLabel(rec) {
+    return formatStampES(rec.full_date) || formatStampES(rec.date) || escapeHtml(rec.date || '—');
+  }
+
   const DASH_PERIODS = [
     { id: 'TODAY', label: 'Hoy' },
     { id: '7D', label: 'Últimos 7 días' },
@@ -624,7 +673,33 @@
       total += amt;
       if (row.isDebt) debt += amt;
     });
-    return { total, debt, own: total - debt, byCategory };
+    let capitalPaid = 0, interestPaid = 0;
+    state.investments.forEach(inv => {
+      if (!getInvestmentCategory(inv.category).isDebt) return;
+      capitalPaid += investmentCapitalPaid(inv);
+      interestPaid += getInvestmentPayments(inv).reduce((a, p) => a + (Number(p.interest) || 0), 0);
+    });
+    return { total, debt, own: total - debt, byCategory, capitalPaid, interestPaid, debtBalance: Math.max(0, debt - capitalPaid) };
+  }
+
+  // AMORTIZACIÓN DE LA INVERSIÓN FINANCIADA (pagos a capital e intereses)
+  function getInvestmentPayments(inv) {
+    return Array.isArray(inv && inv.payments) ? inv.payments : [];
+  }
+  function investmentCapitalPaid(inv) {
+    return getInvestmentPayments(inv).reduce((a, p) => a + (Number(p.capital) || 0), 0);
+  }
+  function investmentDebtBalance(inv) {
+    return Math.max(0, (Number(inv.amount) || 0) - investmentCapitalPaid(inv));
+  }
+  // Sugerencia del próximo pago con cuota fija: interés del mes sobre el saldo y el resto a capital
+  function suggestNextPayment(inv) {
+    const bal = investmentDebtBalance(inv);
+    const r = (Number(inv.rate) || 0) / 100;
+    const interest = Math.round(bal * r);
+    const cuota = estimateMonthlyPayment(inv.amount, inv.rate, inv.term);
+    const capital = cuota > 0 ? Math.min(bal, Math.max(0, Math.round(cuota - interest))) : 0;
+    return { capital, interest, balance: bal };
   }
 
   // Cuota mensual estimada (sistema francés) si hay tasa y plazo
@@ -671,6 +746,14 @@
     }
     const meta = loadMeta();
     if (!meta.deviceId) meta.deviceId = newRecordId('DEV');
+    if (dataResetAtLoad) {
+      // Este equipo quedó en cero: falta limpiar la nube (o tomar lo que ya haya en ella)
+      meta.wipeCloud = DATA_RESET_ID;
+      meta.hashes = {};
+      meta.pending = {};
+      meta.cursor = null;
+      try { localStorage.setItem(SYNC_META_KEY, JSON.stringify(meta)); } catch (e) { /* noop */ }
+    }
 
     function saveMeta() {
       try { localStorage.setItem(SYNC_META_KEY, JSON.stringify(meta)); } catch (e) { console.warn('No se pudo guardar el estado de sincronización', e); }
@@ -890,8 +973,55 @@
       return changed;
     }
 
+    // ---------------- REINICIO DESDE CERO ----------------
+    // Si ningún equipo ha limpiado la nube para este reinicio: marca todo como borrado y deja la marca.
+    // Si otro equipo ya lo hizo: este equipo descarta lo local y toma lo que hay en la nube.
+    async function performCloudWipe() {
+      const resetId = meta.wipeCloud;
+      if (!resetId) return;
+      const table = SYNC_CONFIG.table;
+      const markRes = await api(table + '?select=record_id&collection=eq._resets&record_id=eq.' + encodeURIComponent(resetId), { method: 'GET' });
+      const alreadyDone = (await markRes.json()).length > 0;
+      const userId = meta.session.user.id;
+      const now = new Date().toISOString();
+
+      if (!alreadyDone) {
+        let rows = [];
+        for (let offset = 0; ; offset += 1000) {
+          const r = await api(table + '?select=collection,record_id&deleted=eq.false&order=collection.asc,record_id.asc&limit=1000&offset=' + offset, { method: 'GET' });
+          const page = await r.json();
+          rows = rows.concat(page);
+          if (page.length < 1000) break;
+        }
+        rows = rows.filter(r => r.collection !== '_resets');
+        for (let i = 0; i < rows.length; i += 200) {
+          const batch = rows.slice(i, i + 200).map(r => ({
+            user_id: userId, collection: r.collection, record_id: r.record_id,
+            data: null, deleted: true, updated_at: now, device_id: meta.deviceId,
+          }));
+          await api(table + '?on_conflict=user_id,collection,record_id', {
+            method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify(batch),
+          });
+        }
+        await api(table + '?on_conflict=user_id,collection,record_id', {
+          method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+          body: JSON.stringify([{ user_id: userId, collection: '_resets', record_id: resetId, data: { at: now, device: meta.deviceId, removed: rows.length }, deleted: false, updated_at: now, device_id: meta.deviceId }]),
+        });
+      } else {
+        // Otro equipo ya reinició: no subir nada local, descargar lo que haya en la nube
+        SYNC_COLLECTIONS.forEach(c => { state[c] = []; });
+        persistLocalOnly();
+      }
+      meta.wipeCloud = null;
+      meta.hashes = {};
+      meta.pending = {};
+      meta.cursor = null;
+      saveMeta();
+      return alreadyDone ? 'downloaded' : 'wiped';
+    }
+
     async function countRemote() {
-      const res = await api(SYNC_CONFIG.table + '?select=record_id&deleted=eq.false&limit=1', {
+      const res = await api(SYNC_CONFIG.table + '?select=record_id&deleted=eq.false&collection=neq._resets&limit=1', {
         method: 'GET', headers: { Prefer: 'count=exact' },
       });
       const range = res.headers.get('content-range') || '';
@@ -905,7 +1035,7 @@
     }
 
     function isUserBusy() {
-      const anyModal = Object.keys(state).some(k => /^show.*Modal$/.test(k) && state[k]) || state.showSyncChoice;
+      const anyModal = Object.keys(state).some(k => /^show.*Modal$/.test(k) && state[k]) || state.showSyncChoice || state.amortizeInvestmentId;
       const ae = document.activeElement;
       const typing = ae && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName);
       return anyModal || typing;
@@ -924,9 +1054,15 @@
       status.running = true;
       setStatus('syncing');
       try {
+        if (meta.wipeCloud) status.lastWipe = await performCloudWipe();
         trackChanges();
         await push();
         const changed = await pull();
+        // Protección: el equipo nunca se queda sin las cuentas de Tesorería
+        if (!state.accounts || state.accounts.length === 0) {
+          state.accounts = emptyBusinessData().accounts;
+          persistState();
+        }
         if (pendingCount() > 0) await push();
         meta.lastSync = new Date().toISOString();
         saveMeta();
@@ -955,6 +1091,14 @@
     async function login(email, password) {
       const json = await authRequest('token?grant_type=password', { email, password });
       storeSession(json);
+      // Reinicio desde cero pendiente: limpiar la nube (o tomarla si otro equipo ya lo hizo) sin preguntar
+      if (meta.wipeCloud) {
+        await syncNow();
+        if (meta.wipeCloud) throw new Error(status.message || 'No se pudo completar el reinicio en la nube. Intenta de nuevo.');
+        persistLocalOnly();
+        render();
+        return status.lastWipe === 'downloaded' ? 'downloaded' : 'reset';
+      }
       // ¿Hay datos en la nube y en este equipo? Preguntar qué hacer
       const remote = await countRemote().catch(() => 0);
       status.remoteCount = remote;
@@ -1138,7 +1282,26 @@
   }
 
   // RENDERIZADO PRINCIPAL
+  // Al repintar se conserva el campo donde la persona está escribiendo (foco y posición del cursor),
+  // para que los buscadores y formularios no pierdan lo escrito ni haya que volver a dar clic.
   function render() {
+    const ae = document.activeElement;
+    const keep = ae && ae.id && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) ? {
+      id: ae.id,
+      start: typeof ae.selectionStart === 'number' ? ae.selectionStart : null,
+      end: typeof ae.selectionEnd === 'number' ? ae.selectionEnd : null,
+    } : null;
+    renderView();
+    if (!keep) return;
+    const el = document.getElementById(keep.id);
+    if (!el || el === document.activeElement) return;
+    try {
+      el.focus({ preventScroll: true });
+      if (keep.start !== null && typeof el.setSelectionRange === 'function') el.setSelectionRange(keep.start, keep.end);
+    } catch (e) { /* algunos tipos de campo (number, date) no permiten mover el cursor */ }
+  }
+
+  function renderView() {
     try { if (state.showNewSaleModal) syncSaleHeader(); if (state.showNewPurchaseModal) syncPurchaseHeader(); } catch (e) { /* noop */ }
     const appEl = document.getElementById('app');
     if (!appEl) return;
@@ -1423,12 +1586,14 @@
         <div class="card" style="padding: 1.25rem;">
           <div style="display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; justify-content: space-between;">
             <div style="display: flex; flex-wrap: wrap; gap: 0.75rem; flex: 1; min-width: 280px;">
-              <input 
-                type="text" 
-                class="form-input" 
-                placeholder="🔍 Buscar por SKU, Joya, Metal, Esmeralda, Diamante..." 
+              <input
+                type="search"
+                id="inventory_search"
+                class="form-input"
+                placeholder="🔍 Buscar por SKU, Joya, Metal, Esmeralda, Diamante..."
                 style="max-width: 340px;"
-                value="${state.inventorySearch}"
+                value="${escapeHtml(state.inventorySearch)}"
+                autocomplete="off"
                 oninput="window.yumax.setSearch(this.value)"
               />
               
@@ -1441,6 +1606,8 @@
                 <option value="Dijes" ${state.inventoryCategory === 'Dijes' ? 'selected' : ''}>Dijes & Cruces</option>
                 <option value="Relojes" ${state.inventoryCategory === 'Relojes' ? 'selected' : ''}>Relojes</option>
                 <option value="Piedras Preciosas" ${state.inventoryCategory === 'Piedras Preciosas' ? 'selected' : ''}>Gemas & Esmeraldas</option>
+                <option value="Herrajes" ${state.inventoryCategory === 'Herrajes' ? 'selected' : ''}>Herrajes</option>
+                <option value="Balines" ${state.inventoryCategory === 'Balines' ? 'selected' : ''}>Balines</option>
               </select>
 
               <select class="form-input" style="width: auto;" onchange="window.yumax.setLocationFilter(this.value)">
@@ -1759,7 +1926,7 @@
                       ${(p.supplier_phone || (findSupplierByName(p.supplier) || {}).phone) ? `<div style="font-size: 0.72rem; color: var(--text-secondary);">📞 ${escapeHtml(p.supplier_phone || findSupplierByName(p.supplier).phone)}</div>` : ''}
                       ${p.notes ? `<div style="font-size: 0.75rem; color: var(--text-muted);">${p.notes}</div>` : ''}
                     </td>
-                    <td style="font-size: 0.8rem; color: var(--text-secondary);">${p.date}</td>
+                    <td style="font-size: 0.8rem; color: var(--text-secondary); white-space: nowrap;">${recordDateLabel(p)}</td>
                     <td>
                       <div style="font-size: 0.85rem; font-weight: 600; color: var(--emerald-light);">
                         💎 ${totalUnits} piezas (${itemsCount} ${itemsCount === 1 ? 'joya' : 'joyas'})
@@ -1899,6 +2066,19 @@
           </div>
         </div>
 
+        <div class="card" style="padding: 1rem 1.25rem; display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center;">
+          <input
+            type="search"
+            id="sales_search"
+            class="form-input"
+            placeholder="🔍 Buscar por nombre de cliente..."
+            style="max-width: 340px; flex: 1; min-width: 200px;"
+            value="${escapeHtml(state.salesSearch)}"
+            oninput="window.yumax.setSalesSearch(this.value)"
+          />
+          <span id="sales_search_count" style="font-size: 0.8rem; color: var(--text-secondary);">${salesSearchCountLabel()}</span>
+        </div>
+
         <div class="card" style="padding: 0; overflow: hidden;">
           <table class="data-table">
             <thead>
@@ -1913,10 +2093,39 @@
                 <th style="text-align: right;">Acciones</th>
               </tr>
             </thead>
-            <tbody>
-              ${state.sales.length === 0 ? `
+            <tbody id="sales_tbody">
+              ${renderSalesRows()}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  // Búsqueda de ventas por nombre de cliente (sin tildes ni mayúsculas)
+  function normalizeText(str) {
+    return String(str || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
+  }
+  function getFilteredSales() {
+    const q = normalizeText(state.salesSearch);
+    if (!q) return state.sales;
+    return state.sales.filter(s => normalizeText(s.customer).includes(q));
+  }
+  function salesSearchCountLabel() {
+    if (!normalizeText(state.salesSearch)) return '';
+    const n = getFilteredSales().length;
+    return `${n} ${n === 1 ? 'venta encontrada' : 'ventas encontradas'}`;
+  }
+
+  function renderSalesRows() {
+    const list = getFilteredSales();
+    if (state.sales.length === 0) return `
                 <tr><td colspan="8" style="text-align: center; padding: 2.5rem; color: var(--text-muted);">No hay ventas registradas aún. Registra tu primera venta con el botón superior.</td></tr>
-              ` : state.sales.map(s => {
+              `;
+    if (list.length === 0) return `
+                <tr><td colspan="8" style="text-align: center; padding: 2.5rem; color: var(--text-muted);">No hay ventas para el cliente "${escapeHtml(state.salesSearch)}".</td></tr>
+              `;
+    return list.map(s => {
                 const totalUnits = (s.items || []).reduce((sum, it) => sum + (it.quantity || 1), 0);
                 const itemsCount = (s.items && s.items.length > 0) ? s.items.length : 1;
                 const itemsSummary = (s.items && s.items.length > 0)
@@ -1932,7 +2141,7 @@
                       <div style="font-weight: 600; color: var(--text-primary);">${s.customer}</div>
                       <div style="font-size: 0.75rem; color: var(--text-muted);">${s.phone || 'Sin teléfono'}</div>
                     </td>
-                    <td style="font-size: 0.8rem; color: var(--text-secondary);">${s.date}</td>
+                    <td style="font-size: 0.8rem; color: var(--text-secondary); white-space: nowrap;">${recordDateLabel(s)}</td>
                     <td>
                       <span class="badge ${s.method === 'CASH' ? 'badge-gold' : s.method === 'CREDIT' ? 'badge-warning' : 'badge-emerald'}">
                         ${s.method === 'CASH' ? '💵 Efectivo' : s.method === 'CREDIT' ? '💳 Crédito / Separado' : s.method === 'NEQUI' ? '📱 Nequi' : s.method === 'DAVIPLATA' ? '📱 Daviplata' : '🏦 Transferencia'}
@@ -1961,12 +2170,7 @@
                     </td>
                   </tr>
                 `;
-              }).join('')}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    `;
+              }).join('');
   }
 
   // TAB: CARTERA & CRÉDITOS
@@ -2013,7 +2217,7 @@
                   <td style="font-family: monospace;">${formatCOP(c.total)}</td>
                   <td style="font-family: monospace; color: var(--emerald-light);">${formatCOP(c.paid)}</td>
                   <td style="font-family: monospace; font-weight: 700; color: var(--warning-primary);">${formatCOP(c.balance)}</td>
-                  <td style="font-size: 0.8rem; color: var(--text-secondary);">${c.dueDate}</td>
+                  <td style="font-size: 0.8rem; color: var(--text-secondary); white-space: nowrap;">${/^\d{4}-\d{2}-\d{2}$/.test(c.dueDate || '') ? formatDateKeyES(c.dueDate) : escapeHtml(c.dueDate || '—')}</td>
                   <td>
                     <span class="badge ${c.status === 'PAID' ? 'badge-emerald' : c.status === 'OVERDUE' ? 'badge-danger' : 'badge-warning'}">
                       ${c.status === 'PAID' ? 'LIQUIDADO' : c.status === 'OVERDUE' ? 'VENCIDO' : 'ACTIVO'}
@@ -2124,7 +2328,7 @@
                 <tr>
                   <td>
                     <div style="font-weight: 600; color: var(--text-primary); font-family: monospace;">${e.id}</div>
-                    <div style="font-size: 0.75rem; color: var(--text-muted);">${e.date}</div>
+                    <div style="font-size: 0.75rem; color: var(--text-muted);">${recordDateLabel(e)}</div>
                   </td>
                   <td style="font-weight: 600; color: var(--text-primary);">${e.concept}</td>
                   <td><span class="badge badge-gold">${e.account_name}</span></td>
@@ -2731,6 +2935,11 @@
             <div class="metric-value" style="color: var(--warning-primary);">${formatCOP(inv.debt)}</div>
             <div style="font-size: 0.75rem; color: var(--text-secondary); margin-top: 0.4rem;">${inv.total > 0 ? (inv.debt / inv.total * 100).toFixed(1) : '0.0'}% (tarjetas, créditos y préstamos)</div>
           </div>
+          <div class="metric-card">
+            <div class="metric-label">Saldo de deuda por pagar</div>
+            <div class="metric-value" style="color: var(--danger-primary);">${formatCOP(inv.debtBalance)}</div>
+            <div style="font-size: 0.75rem; color: var(--text-secondary); margin-top: 0.4rem;">Abonado a capital ${formatCOP(inv.capitalPaid)} · Intereses pagados ${formatCOP(inv.interestPaid)}</div>
+          </div>
         </div>
 
         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1.5rem;">
@@ -2791,16 +3000,40 @@
                   <th style="text-align: right;">Tasa mensual</th>
                   <th style="text-align: right;">Plazo</th>
                   <th style="text-align: right;">Cuota estimada</th>
+                  <th style="text-align: right;">Abonado a capital</th>
+                  <th style="text-align: right;">Saldo deuda</th>
                   <th>Cuenta destino</th>
                   <th></th>
                 </tr>
               </thead>
               <tbody>
                 ${list.length === 0 ? `
-                  <tr><td colspan="9" style="text-align: center; padding: 2rem; color: var(--text-muted);">No hay aportes registrados aún.</td></tr>
+                  <tr><td colspan="11" style="text-align: center; padding: 2rem; color: var(--text-muted);">No hay aportes registrados aún.</td></tr>
                 ` : list.map(i => {
                   const c = getInvestmentCategory(i.category);
                   const cuota = estimateMonthlyPayment(i.amount, i.rate, i.term);
+                  const pays = getInvestmentPayments(i).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+                  const capPaid = investmentCapitalPaid(i);
+                  const debtBal = investmentDebtBalance(i);
+                  const amortCells = c.isDebt ? `
+                      <td style="text-align: right; font-family: monospace; white-space: nowrap; color: var(--emerald-light);">${formatCOP(capPaid)}</td>
+                      <td style="text-align: right; font-family: monospace; white-space: nowrap; font-weight: 700; color: ${debtBal > 0 ? 'var(--danger-primary)' : 'var(--emerald-light)'};">${debtBal > 0 ? formatCOP(debtBal) : '✓ Pagada'}</td>`
+                    : `<td style="text-align: right;">—</td><td style="text-align: right;">—</td>`;
+                  const paysRow = c.isDebt && pays.length ? `
+                    <tr>
+                      <td colspan="11" style="background: var(--bg-primary); padding: 0.6rem 1.25rem;">
+                        <div style="font-size: 0.75rem; font-weight: 700; color: var(--text-secondary); margin-bottom: 0.35rem;">Pagos de ${escapeHtml(i.source || c.label)}</div>
+                        ${pays.map(p => `
+                          <div style="display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; align-items: center; font-size: 0.8rem; padding: 0.25rem 0; border-bottom: 1px solid var(--border-subtle);">
+                            <span style="min-width: 90px;">${formatDateKeyES(extractDateKey(p.date))}</span>
+                            <span>Capital <strong style="font-family: monospace;">${formatCOP(p.capital)}</strong></span>
+                            <span>Interés <strong style="font-family: monospace;">${formatCOP(p.interest)}</strong></span>
+                            <span style="color: var(--text-muted);">${p.account_name ? 'Desde ' + escapeHtml(p.account_name) : 'Sin afectar saldos'}${p.notes ? ' · ' + escapeHtml(p.notes) : ''}</span>
+                            <button class="btn-secondary" style="margin-left: auto; padding: 0.15rem 0.45rem; font-size: 0.68rem;" onclick="window.yumax.deleteInvestmentPayment('${i.id}', '${p.id}')">Eliminar pago</button>
+                          </div>
+                        `).join('')}
+                      </td>
+                    </tr>` : '';
                   return `
                     <tr>
                       <td style="white-space: nowrap;">${formatDateKeyES(extractDateKey(i.date))}</td>
@@ -2813,15 +3046,19 @@
                       <td style="text-align: right; font-family: monospace; white-space: nowrap;">${i.rate ? Number(i.rate).toLocaleString('es-CO') + '%' : '—'}</td>
                       <td style="text-align: right; font-family: monospace; white-space: nowrap;">${i.term ? i.term + ' m' : '—'}</td>
                       <td style="text-align: right; font-family: monospace; white-space: nowrap;">${cuota > 0 ? formatCOP(Math.round(cuota)) : '—'}</td>
+                      ${amortCells}
                       <td style="font-size: 0.8rem; color: var(--text-secondary);">${i.account_name ? escapeHtml(i.account_name) : 'Sin afectar saldos'}</td>
-                      <td><button class="btn-secondary" style="padding: 0.2rem 0.5rem; font-size: 0.7rem;" onclick="window.yumax.deleteInvestment('${i.id}')">Eliminar</button></td>
-                    </tr>`;
+                      <td style="white-space: nowrap;">
+                        ${c.isDebt && debtBal > 0 ? `<button class="btn-gold" style="padding: 0.2rem 0.5rem; font-size: 0.7rem;" onclick="window.yumax.openAmortizeModal('${i.id}')">💳 Abonar</button>` : ''}
+                        <button class="btn-secondary" style="padding: 0.2rem 0.5rem; font-size: 0.7rem;" onclick="window.yumax.deleteInvestment('${i.id}')">Eliminar</button>
+                      </td>
+                    </tr>${paysRow}`;
                 }).join('')}
               </tbody>
             </table>
           </div>
           <div style="padding: 0.6rem 1.25rem; font-size: 0.72rem; color: var(--text-muted); border-top: 1px solid var(--border-subtle);">
-            La cuota estimada usa el sistema de cuota fija (francés) con la tasa mensual y el plazo que registres; es una referencia, verifica con tu entidad.
+            La cuota estimada usa el sistema de cuota fija (francés) con la tasa mensual y el plazo que registres; es una referencia, verifica con tu entidad. Con "💳 Abonar" registras cada pago: lo abonado a capital baja el saldo de la deuda y, si eliges una cuenta, el pago (capital + interés) se descuenta de su saldo.
           </div>
         </div>
       </div>
@@ -2839,7 +3076,7 @@
     return key === todayKey() ? nowLocalStamp() : key + ' ' + nowLocalStamp().slice(11);
   }
   function displayDateFor(key, stamp) {
-    return key === todayKey() ? 'Hoy, ' + stamp.slice(11) : formatDateKeyES(key);
+    return formatStampES(stamp) || formatDateKeyES(key);
   }
   function addDaysKey(key, days) {
     const d = new Date(key + 'T12:00:00');
@@ -2864,6 +3101,12 @@
     if (g('sale_phone')) state.saleForm.phone = g('sale_phone').value;
     if (g('sale_method')) state.saleForm.method = g('sale_method').value;
     if (g('sale_date')) state.saleForm.date = g('sale_date').value;
+    if (g('sale_down')) state.saleForm.downPayment = g('sale_down').value;
+    if (g('sale_down_account')) state.saleForm.downAccount = g('sale_down_account').value;
+    if (g('sale_due')) state.saleForm.dueDate = g('sale_due').value;
+  }
+  function saleFormTotal() {
+    return ((state.saleForm && state.saleForm.items) || []).reduce((acc, it) => acc + (Number(it.subtotal) || 0), 0);
   }
   function syncPurchaseHeader() {
     const g = id => document.getElementById(id);
@@ -3031,6 +3274,7 @@
     ['Anillos', 'Anillos & Compromiso'], ['Cadenas', 'Cadenas'], ['Pulseras', 'Pulseras'],
     ['Aretes', 'Aretes & Topos'], ['Dijes', 'Dijes & Cruces'], ['Relojes', 'Relojes'],
     ['Piedras Preciosas', 'Gemas / Esmeraldas'],
+    ['Herrajes', 'Herrajes'], ['Balines', 'Balines'],
   ];
   const JEWELRY_COLORS = ['Amarillo', 'Blanco', 'Rosa', 'Dos tonos', 'Tricolor', 'Plateado', 'Negro', 'Otro'];
   const JEWELRY_MATERIALS = ['Oro Amarillo', 'Oro Blanco', 'Oro Rosa', 'Oro Italiano', 'Plata', 'Platino', 'Acero'];
@@ -3242,7 +3486,7 @@
                   <label style="display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.35rem;">
                     Forma de Pago *
                   </label>
-                  <select id="sale_method" class="form-input">
+                  <select id="sale_method" class="form-input" onchange="window.yumax.onSaleMethodChange(this.value)">
                     <option value="CASH" ${state.saleForm.method === 'CASH' ? 'selected' : ''}>💵 Efectivo (Caja General)</option>
                     <option value="BANK" ${state.saleForm.method === 'BANK' ? 'selected' : ''}>🏦 Bancolombia / Transf.</option>
                     <option value="NEQUI" ${state.saleForm.method === 'NEQUI' ? 'selected' : ''}>📱 Nequi Yumax</option>
@@ -3256,6 +3500,30 @@
                     Fecha de la venta *
                   </label>
                   <input type="date" id="sale_date" class="form-input" value="${state.saleForm.date || todayKey()}" max="${todayKey()}" required />
+                  <div style="font-size: 0.7rem; color: var(--text-muted); margin-top: 0.25rem;">Hoy por defecto. Cámbiala si registras una venta atrasada.</div>
+                </div>
+              </div>
+
+              <!-- VENTA A CRÉDITO: ABONO INICIAL Y SALDO -->
+              <div id="sale_credit_box" style="display: ${state.saleForm.method === 'CREDIT' ? 'grid' : 'none'}; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 1rem; margin-bottom: 1.25rem; padding: 1rem; border: 1px dashed var(--warning-primary); border-radius: 10px;">
+                <div>
+                  <label style="display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.35rem;">Abono inicial (COP) — puede ser $0</label>
+                  <input type="number" id="sale_down" class="form-input" min="0" step="1" value="${Number(state.saleForm.downPayment) || 0}" oninput="window.yumax.updateSaleCreditBalance()" />
+                </div>
+                <div>
+                  <label style="display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.35rem;">¿Dónde entra el abono?</label>
+                  <select id="sale_down_account" class="form-input">
+                    ${state.accounts.map(a => `<option value="${a.id}" ${(state.saleForm.downAccount || getCashAccount().id) === a.id ? 'selected' : ''}>${a.icon || ''} ${escapeHtml(a.name)}</option>`).join('')}
+                  </select>
+                </div>
+                <div>
+                  <label style="display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.35rem;">Fecha límite para pagar el saldo</label>
+                  <input type="date" id="sale_due" class="form-input" value="${state.saleForm.dueDate || addDaysKey(state.saleForm.date || todayKey(), 30)}" />
+                </div>
+                <div>
+                  <div style="font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.35rem;">Saldo pendiente</div>
+                  <div id="sale_credit_balance" style="font-size: 1.15rem; font-weight: 700; font-family: monospace; color: var(--warning-primary);">${formatCOP(Math.max(0, saleFormTotal() - (Number(state.saleForm.downPayment) || 0)))}</div>
+                  <div style="font-size: 0.7rem; color: var(--text-muted);">Total ${formatCOP(saleFormTotal())} − abono</div>
                 </div>
               </div>
 
@@ -3624,7 +3892,7 @@
                 <div style="width: 28px; height: 28px;">${YUMAX_LOGO_SVG}</div>
                 <div>
                   <h3 style="color: var(--gold-light); margin: 0; font-size: 1.15rem; font-family: var(--font-serif);">Comprobante Oficial de Venta POS</h3>
-                  <div style="font-size: 0.75rem; color: var(--text-secondary);">${s.invoice} • ${s.date}</div>
+                  <div style="font-size: 0.75rem; color: var(--text-secondary);">${s.invoice} • ${recordDateLabel(s)}</div>
                 </div>
               </div>
               <button class="btn-secondary" style="padding: 0.25rem 0.5rem;" onclick="window.yumax.closeReceiptModal()">✕</button>
@@ -3656,7 +3924,7 @@
                 </div>
                 <div style="display: flex; justify-content: space-between;">
                   <span style="color: var(--text-secondary);">Fecha / Hora:</span>
-                  <span>${s.date}</span>
+                  <span>${recordDateLabel(s)}</span>
                 </div>
                 <div style="display: flex; justify-content: space-between;">
                   <span style="color: var(--text-secondary);">Cliente:</span>
@@ -3670,6 +3938,23 @@
                   <span style="color: var(--text-secondary);">Medio de Pago:</span>
                   <strong style="color: var(--emerald-light);">${s.method === 'CASH' ? 'Efectivo' : s.method === 'CREDIT' ? 'Crédito / Separado' : s.method}</strong>
                 </div>
+                ${s.method === 'CREDIT' ? (() => {
+                  const cr = state.credits.find(c => c.invoice === s.invoice);
+                  const down = Number(s.down_payment) || 0;
+                  return `
+                <div style="display: flex; justify-content: space-between;">
+                  <span style="color: var(--text-secondary);">Abono inicial:</span>
+                  <strong>${formatCOP(down)}</strong>
+                </div>
+                <div style="display: flex; justify-content: space-between;">
+                  <span style="color: var(--text-secondary);">Saldo pendiente${cr ? ' (hoy)' : ''}:</span>
+                  <strong style="color: var(--warning-primary);">${formatCOP(cr ? cr.balance : (Number(s.credit_balance) || Math.max(0, s.total - down)))}</strong>
+                </div>
+                ${cr && cr.dueDate ? `<div style="display: flex; justify-content: space-between;">
+                  <span style="color: var(--text-secondary);">Fecha límite:</span>
+                  <span>${/^\d{4}-\d{2}-\d{2}$/.test(cr.dueDate) ? formatDateKeyES(cr.dueDate) : escapeHtml(cr.dueDate)}</span>
+                </div>` : ''}`;
+                })() : ''}
               </div>
 
               <div style="margin-bottom: 1.25rem;">
@@ -3754,7 +4039,7 @@
                   <h3 style="color: var(--gold-light); margin: 0; font-size: 1.15rem; font-family: var(--font-serif);">
                     🛍️ Detalle del Lote de Compra: ${pur.purchase_number || pur.id}
                   </h3>
-                  <div style="font-size: 0.75rem; color: var(--text-secondary);">Proveedor: <strong>${pur.supplier}</strong> • ${pur.date}</div>
+                  <div style="font-size: 0.75rem; color: var(--text-secondary);">Proveedor: <strong>${pur.supplier}</strong> • ${recordDateLabel(pur)}</div>
                 </div>
               </div>
               <button class="btn-secondary" style="padding: 0.25rem 0.5rem;" onclick="window.yumax.closePurchaseDetailModal()">✕</button>
@@ -3764,7 +4049,7 @@
               <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
                 <div><span style="color: var(--text-secondary);">Proveedor / Orfebre:</span> <strong>${escapeHtml(pur.supplier)}</strong>${pur.supplier_phone ? ` · 📞 ${escapeHtml(pur.supplier_phone)}` : ''}</div>
                 <div><span style="color: var(--text-secondary);">Cuenta de Pago:</span> <strong>${pur.account_name || 'Tesorería General'}</strong></div>
-                <div><span style="color: var(--text-secondary);">Fecha de Adquisición:</span> <span>${pur.date}</span></div>
+                <div><span style="color: var(--text-secondary);">Fecha de Adquisición:</span> <span>${recordDateLabel(pur)}</span></div>
                 <div><span style="color: var(--text-secondary);">Registrado Por:</span> <span>${pur.user}</span></div>
               </div>
               ${pur.notes ? `<div style="margin-top: 0.5rem; font-size: 0.8rem; color: var(--text-muted);"><span style="color: var(--text-secondary);">Notas:</span> ${pur.notes}</div>` : ''}
@@ -3912,7 +4197,7 @@
                 </div>
                 <div>
                   <label style="display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.35rem;">Fecha del aporte *</label>
-                  <input type="date" id="inv_date" class="form-input" value="${todayKey()}" required />
+                  <input type="date" id="inv_date" class="form-input" value="${todayKey()}" max="${todayKey()}" required />
                 </div>
               </div>
 
@@ -3954,6 +4239,64 @@
               <div style="display: flex; justify-content: flex-end; gap: 0.75rem;">
                 <button type="button" class="btn-secondary" onclick="window.yumax.closeModals()">Cancelar</button>
                 <button type="submit" class="btn-gold">Registrar Aporte</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
+    // Modal: Abono (amortización) a una inversión financiada
+    const amortInv = state.amortizeInvestmentId ? state.investments.find(i => i.id === state.amortizeInvestmentId) : null;
+    if (amortInv) {
+      const ac = getInvestmentCategory(amortInv.category);
+      const sug = suggestNextPayment(amortInv);
+      const lblA = 'display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.35rem;';
+      html += `
+        <div class="modal-overlay" onclick="if(event.target === this) window.yumax.closeModals()">
+          <div class="modal-container" style="max-width: 560px;">
+            <div class="modal-header">
+              <div>
+                <h3 style="color: var(--gold-light); margin: 0; font-size: 1.2rem; font-family: var(--font-serif);">💳 Abonar a deuda</h3>
+                <div style="font-size: 0.78rem; color: var(--text-secondary);">${ac.icon} ${ac.label}${amortInv.source ? ' · ' + escapeHtml(amortInv.source) : ''}</div>
+              </div>
+              <button class="btn-secondary" style="padding: 0.25rem 0.5rem;" onclick="window.yumax.closeModals()">✕</button>
+            </div>
+            <div style="display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; padding: 0.75rem 1rem; border-radius: 10px; background: var(--bg-primary); margin-bottom: 1rem; font-size: 0.85rem;">
+              <span>Monto financiado <strong style="font-family: monospace;">${formatCOP(amortInv.amount)}</strong></span>
+              <span>Saldo actual <strong style="font-family: monospace; color: var(--danger-primary);">${formatCOP(sug.balance)}</strong></span>
+            </div>
+            <form onsubmit="window.yumax.submitInvestmentPayment(event)">
+              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; margin-bottom: 1rem;">
+                <div>
+                  <label style="${lblA}">Abono a capital (COP) *</label>
+                  <input type="number" id="amort_capital" class="form-input" min="0" step="1" max="${sug.balance}" value="${sug.capital || ''}" placeholder="ej. 500000" oninput="window.yumax.updateAmortPreview()" />
+                </div>
+                <div>
+                  <label style="${lblA}">Intereses pagados (COP)</label>
+                  <input type="number" id="amort_interest" class="form-input" min="0" step="1" value="${sug.interest || 0}" oninput="window.yumax.updateAmortPreview()" />
+                </div>
+                <div>
+                  <label style="${lblA}">Fecha del pago *</label>
+                  <input type="date" id="amort_date" class="form-input" value="${todayKey()}" max="${todayKey()}" required />
+                </div>
+                <div>
+                  <label style="${lblA}">¿De qué cuenta salió el pago?</label>
+                  <select id="amort_account" class="form-input">
+                    <option value="">— No descontar de ninguna cuenta</option>
+                    ${state.accounts.map(a => `<option value="${a.id}">${a.icon || ''} ${escapeHtml(a.name)} (Saldo: ${formatCOP(a.balance)})</option>`).join('')}
+                  </select>
+                </div>
+              </div>
+              <div style="margin-bottom: 1rem;">
+                <label style="${lblA}">Notas</label>
+                <input type="text" id="amort_notes" class="form-input" placeholder="ej. Cuota 3 de 24" />
+              </div>
+              <div id="amort_preview" style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1.25rem;"></div>
+              ${sug.capital > 0 ? `<div style="font-size: 0.72rem; color: var(--text-muted); margin-bottom: 1rem;">Valores sugeridos con la tasa y el plazo registrados (cuota fija). Ajústalos a lo que dice tu extracto.</div>` : ''}
+              <div style="display: flex; justify-content: flex-end; gap: 0.75rem;">
+                <button type="button" class="btn-secondary" onclick="window.yumax.closeModals()">Cancelar</button>
+                <button type="submit" class="btn-gold">Registrar pago</button>
               </div>
             </form>
           </div>
@@ -4096,6 +4439,7 @@
         const r = await Sync.login(email, password);
         if (r === 'uploaded') alert('Sesión iniciada. Los datos de este equipo se subieron a la nube.');
         if (r === 'downloaded') alert('Sesión iniciada. Se descargaron tus datos desde la nube.');
+        if (r === 'reset') alert('Sesión iniciada. La app quedó en cero y sincronizada con la nube. Ya puedes registrar desde el principio.');
         render();
       } catch (err) {
         const msg = /invalid login|invalid_grant|credentials/i.test(err.message) ? 'Correo o contraseña incorrectos.' : err.message;
@@ -4231,7 +4575,83 @@
         if (linked.length) state.cashMovements = state.cashMovements.filter(c => !(c.type === 'INVERSION' && c.ref === inv.id));
         else postCash(acc.id, -(Number(inv.amount) || 0), 'INVERSION_ANULADA', inv.id, 'Reverso de aporte eliminado');
       }
+      // Los pagos de esa deuda también se reversan de las cuentas
+      state.cashMovements = state.cashMovements.filter(c => !(c.type === 'PAGO_DEUDA' && c.ref === inv.id));
       state.investments = state.investments.filter(i => i.id !== invId);
+      persistState();
+      render();
+    },
+
+    openAmortizeModal(invId) {
+      state.amortizeInvestmentId = invId;
+      render();
+      window.yumax.updateAmortPreview();
+    },
+
+    updateAmortPreview() {
+      const inv = state.investments.find(i => i.id === state.amortizeInvestmentId);
+      const out = document.getElementById('amort_preview');
+      if (!inv || !out) return;
+      const cap = Math.max(0, parseFloat(document.getElementById('amort_capital').value) || 0);
+      const intr = Math.max(0, parseFloat(document.getElementById('amort_interest').value) || 0);
+      const bal = investmentDebtBalance(inv);
+      out.innerHTML = `Pago total <strong style="font-family: monospace;">${formatCOP(cap + intr)}</strong> · Saldo después del pago <strong style="font-family: monospace; color: var(--danger-primary);">${formatCOP(Math.max(0, bal - cap))}</strong>` +
+        (cap > bal ? ` <span style="color: var(--danger-primary);">(el abono supera el saldo)</span>` : '');
+    },
+
+    submitInvestmentPayment(e) {
+      if (e) e.preventDefault();
+      const inv = state.investments.find(i => i.id === state.amortizeInvestmentId);
+      if (!inv) return;
+      const capital = Math.round(parseFloat(document.getElementById('amort_capital').value) || 0);
+      const interest = Math.round(parseFloat(document.getElementById('amort_interest').value) || 0);
+      const dateKeyVal = document.getElementById('amort_date').value;
+      const accId = document.getElementById('amort_account').value;
+      const notes = document.getElementById('amort_notes').value.trim();
+      const bal = investmentDebtBalance(inv);
+
+      const dErr = validateOpDate(dateKeyVal);
+      if (dErr) { alert(dErr); return; }
+      if (capital < 0 || interest < 0) { alert('Los valores no pueden ser negativos.'); return; }
+      if (capital + interest <= 0) { alert('Ingresa el abono a capital y/o los intereses pagados.'); return; }
+      if (capital > bal) { alert(`El abono a capital (${formatCOP(capital)}) supera el saldo de la deuda (${formatCOP(bal)}).`); return; }
+
+      const acc = accId ? state.accounts.find(a => a.id === accId) : null;
+      const stamp = stampForDate(dateKeyVal);
+      const payId = newRecordId('PAY');
+      const cat = getInvestmentCategory(inv.category);
+      if (acc) {
+        postCash(acc.id, -(capital + interest), 'PAGO_DEUDA', inv.id,
+          `Pago ${cat.label}${inv.source ? ' - ' + inv.source : ''} (capital ${formatCOP(capital)}, interés ${formatCOP(interest)})`,
+          { payment_id: payId, date: stamp });
+      }
+      inv.payments = getInvestmentPayments(inv).concat([{
+        id: payId,
+        date: stamp,
+        capital,
+        interest,
+        account_id: acc ? acc.id : null,
+        account_name: acc ? acc.name : null,
+        notes,
+        user: state.activeUser.email,
+      }]);
+
+      persistState();
+      state.amortizeInvestmentId = null;
+      render();
+      const left = investmentDebtBalance(inv);
+      alert(`Pago registrado. ${left > 0 ? 'Saldo pendiente de la deuda: ' + formatCOP(left) : '¡Deuda pagada por completo!'}`);
+    },
+
+    deleteInvestmentPayment(invId, payId) {
+      const inv = state.investments.find(i => i.id === invId);
+      if (!inv) return;
+      const p = getInvestmentPayments(inv).find(x => x.id === payId);
+      if (!p) return;
+      if (!confirm(`¿Eliminar el pago del ${formatDateKeyES(extractDateKey(p.date))} (capital ${formatCOP(p.capital)}, interés ${formatCOP(p.interest)})?` +
+        (p.account_name ? `\n\nSe devolverán ${formatCOP((Number(p.capital) || 0) + (Number(p.interest) || 0))} al saldo de ${p.account_name}.` : ''))) return;
+      inv.payments = getInvestmentPayments(inv).filter(x => x.id !== payId);
+      state.cashMovements = state.cashMovements.filter(c => c.payment_id !== payId);
       persistState();
       render();
     },
@@ -4251,6 +4671,16 @@
     setSearch(term) {
       state.inventorySearch = term;
       render();
+    },
+
+    // Filtra la tabla de ventas sin repintar toda la pantalla (no pierde el foco al escribir)
+    setSalesSearch(term) {
+      state.salesSearch = term;
+      const tbody = document.getElementById('sales_tbody');
+      const count = document.getElementById('sales_search_count');
+      if (!tbody) { render(); return; }
+      tbody.innerHTML = renderSalesRows();
+      if (count) count.textContent = salesSearchCountLabel();
     },
 
     setCategoryFilter(cat) {
@@ -4280,6 +4710,9 @@
         phone: '',
         method: 'CASH',
         date: todayKey(),
+        downPayment: 0,
+        downAccount: getCashAccount() ? getCashAccount().id : '',
+        dueDate: '',
         notes: '',
         items: [],
         pickerProductId: firstAvailable ? firstAvailable.id : '',
@@ -4288,6 +4721,21 @@
       };
       state.showNewSaleModal = true;
       render();
+    },
+
+    onSaleMethodChange(method) {
+      state.saleForm.method = method;
+      const box = document.getElementById('sale_credit_box');
+      if (box) box.style.display = method === 'CREDIT' ? 'grid' : 'none';
+      window.yumax.updateSaleCreditBalance();
+    },
+
+    updateSaleCreditBalance() {
+      const downEl = document.getElementById('sale_down');
+      const out = document.getElementById('sale_credit_balance');
+      const down = Math.max(0, parseFloat(downEl ? downEl.value : 0) || 0);
+      state.saleForm.downPayment = downEl ? downEl.value : 0;
+      if (out) out.textContent = formatCOP(Math.max(0, saleFormTotal() - down));
     },
 
     openNewPurchaseModal() {
@@ -4347,6 +4795,7 @@
       state.showNewPurchaseModal = false;
       state.showNewExpenseModal = false;
       state.showNewInvestmentModal = false;
+      state.amortizeInvestmentId = null;
       state.showReceiptModal = false;
       state.showPurchaseDetailModal = false;
       state.selectedProductForKardex = null;
@@ -4720,6 +5169,23 @@
       const invoiceNumber = 'POS-' + Math.floor(892000 + Math.random() * 9000);
       const total = state.saleForm.items.reduce((acc, it) => acc + it.subtotal, 0);
 
+      // Venta a crédito: abono inicial (puede ser $0) y saldo pendiente
+      let downPayment = 0, downAccId = null, dueKey = null;
+      if (method === 'CREDIT') {
+        const downEl = document.getElementById('sale_down');
+        const downAccEl = document.getElementById('sale_down_account');
+        const dueEl = document.getElementById('sale_due');
+        downPayment = Math.round(parseFloat(downEl ? downEl.value : state.saleForm.downPayment) || 0);
+        downAccId = (downAccEl && downAccEl.value) || getCashAccount().id;
+        dueKey = (dueEl && /^\d{4}-\d{2}-\d{2}$/.test(dueEl.value)) ? dueEl.value : addDaysKey(saleDateKey, 30);
+        if (downPayment < 0) { alert('El abono no puede ser negativo.'); return; }
+        if (downPayment >= total) {
+          alert(`El abono (${formatCOP(downPayment)}) cubre todo el total (${formatCOP(total)}). Si el cliente paga completo, elige la forma de pago correspondiente en lugar de Crédito.`);
+          return;
+        }
+        if (dueKey < saleDateKey) { alert('La fecha límite no puede ser anterior a la fecha de la venta.'); return; }
+      }
+
       // 1. Descontar stock y registrar Kardex por cada joya vendida
       state.saleForm.items.forEach(it => {
         const prod = state.products.find(p => p.id === it.product_id);
@@ -4753,23 +5219,31 @@
         total,
         items: JSON.parse(JSON.stringify(state.saleForm.items)),
         status: method === 'CREDIT' ? 'CARTERA' : 'PAID',
+        down_payment: method === 'CREDIT' ? downPayment : null,
+        credit_balance: method === 'CREDIT' ? total - downPayment : null,
         user: state.activeUser.email,
       };
       state.sales.unshift(newSale);
 
       // 3. Afectar Cartera o Tesorería
       if (method === 'CREDIT') {
+        const creditId = newRecordId('CRED');
         state.credits.unshift({
-          id: newRecordId('CRED'),
+          id: creditId,
           customer,
           phone: phone || 'No registrado',
           invoice: invoiceNumber,
           total,
           paid: 0,
+          paid_base: 0,
           balance: total,
-          dueDate: addDaysKey(saleDateKey, 30),
+          dueDate: dueKey,
           status: 'ACTIVE',
         });
+        // El abono inicial entra a la cuenta elegida y queda descontado del saldo del crédito
+        if (downPayment > 0) {
+          postCash(downAccId, downPayment, 'ABONO', invoiceNumber, `Abono inicial de ${customer}`, { credit_id: creditId, date: saleStamp });
+        }
       } else {
         const targetAcc = state.accounts.find(a => a.type === method) || state.accounts[0];
         postCash(targetAcc.id, total, 'VENTA', invoiceNumber, `Venta a ${customer}`, { date: saleStamp });
@@ -5136,7 +5610,7 @@
         amount,
         account_id: acc.id,
         account_name: acc.name,
-        date: 'Hoy, ' + nowLocalStamp().slice(11),
+        date: formatStampES(nowLocalStamp()),
         full_date: nowLocalStamp(),
         user: state.activeUser.email,
       });
@@ -5229,7 +5703,7 @@
         id: newRecordId('SALE'),
         invoice: inv,
         customer: cust,
-        date: 'Hoy, ' + nowLocalStamp().slice(11),
+        date: formatStampES(nowLocalStamp()),
         full_date: nowLocalStamp(),
         method: 'CASH',
         total: p.sale_price,
